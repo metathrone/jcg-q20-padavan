@@ -1,0 +1,231 @@
+name: Build JCG Q20 (pb-boot) Padavan 4.4
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "执行模式：build（完整编译固件）或 preflight（快速校验补丁、分区布局与 cloudflared 交叉编译）"
+        type: choice
+        options: [build, preflight]
+        default: build
+      publish_release:
+        description: "build 模式下自动发布到 GitHub Releases（仅保留最新版）"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: jcg-q20-padavan-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  BUILD_DIR: /mnt/padavan-q20
+  # JCG Q20 pb-boot firmware partition: 0x200000 .. 0x1a00000 = 24 MiB (25165824 bytes)
+  MAX_TRX_BYTES: "25165824"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout build repository
+        uses: actions/checkout@v7
+
+      - name: Prepare build disk & dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc 2>/dev/null || true
+          sudo mkdir -p "$BUILD_DIR"
+          sudo chown -R "$USER:$USER" "$BUILD_DIR"
+          sudo apt-get -y update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake autopoint bc bison build-essential ca-certificates \
+            cmake cpio curl fakeroot file flex gawk gcc-multilib g++-multilib \
+            gettext git gperf help2man jq kmod libc-dev-bin libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libssl-dev \
+            libtool-bin nano p7zip-full patch pkg-config python3 python3-docutils \
+            rsync shellcheck texinfo u-boot-tools unzip wget xxd xz-utils zlib1g-dev
+          df -h / /mnt
+
+      - name: Cross-compile latest official cloudflared (mipsle softfloat + UPX)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 1. Install latest official Go toolchain cleanly without Node-based actions
+          GO_VER=$(curl -fsSL "https://go.dev/dl/?mode=json" | jq -r '.[0].version')
+          echo "Installing ${GO_VER}..."
+          curl -fsSL "https://go.dev/dl/${GO_VER}.linux-amd64.tar.gz" -o /tmp/go.tar.gz
+          sudo rm -rf /usr/local/go
+          sudo tar -C /usr/local -xzf /tmp/go.tar.gz
+          rm -f /tmp/go.tar.gz
+          export PATH="/usr/local/go/bin:$PATH"
+          go version
+
+          # 2. Install UPX via GitHub API (with GH_TOKEN to avoid rate limits)
+          UPX_JSON=$(gh api repos/upx/upx/releases/latest)
+          UPX_URL=$(echo "$UPX_JSON" | jq -r '.assets[] | select(.name | test("amd64_linux\\.tar\\.xz$")) | .browser_download_url' | head -n 1)
+          test -n "$UPX_URL" && test "$UPX_URL" != "null"
+          curl -fsSL "$UPX_URL" -o /tmp/upx.tar.xz
+          mkdir -p /tmp/upx-extract
+          tar -xf /tmp/upx.tar.xz -C /tmp/upx-extract --strip-components=1
+          sudo install -m 755 /tmp/upx-extract/upx /usr/local/bin/upx
+          upx --version | head -n 1
+
+          # 3. Query latest official cloudflare/cloudflared release tag & cross-compile mipsle softfloat
+          CF_TAG=$(gh api repos/cloudflare/cloudflared/releases/latest --jq '.tag_name')
+          echo "Building cloudflare/cloudflared ${CF_TAG} for linux/mipsle (GOMIPS=softfloat)..."
+          git clone --depth=1 --branch "$CF_TAG" https://github.com/cloudflare/cloudflared.git /tmp/cloudflared-src
+          BUILD_DATE=$(date -u '+%Y-%m-%d-%H:%M UTC')
+          (
+            cd /tmp/cloudflared-src
+            CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat GOFIPS140=off GOTOOLCHAIN=auto \
+              go build -mod=readonly -trimpath \
+              -ldflags="-s -w -X 'main.Version=${CF_TAG}' -X 'main.BuildTime=${BUILD_DATE}'" \
+              -o /tmp/cloudflared-mipsle github.com/cloudflare/cloudflared/cmd/cloudflared
+          )
+          upx --lzma --best /tmp/cloudflared-mipsle
+
+          # 4. Verify compiled mipsle binary with qemu-mipsel-static
+          QEMU_URL=$(gh api repos/multiarch/qemu-user-static/releases/latest --jq '.assets[] | select(.name == "qemu-mipsel-static") | .browser_download_url')
+          if [ -z "$QEMU_URL" ] || [ "$QEMU_URL" = "null" ]; then
+            QEMU_URL="https://github.com/multiarch/qemu-user-static/releases/download/v7.2.0-1/qemu-mipsel-static"
+          fi
+          curl -fsSL "$QEMU_URL" -o /tmp/qemu-mipsel-static
+          chmod 755 /tmp/qemu-mipsel-static
+          /tmp/qemu-mipsel-static /tmp/cloudflared-mipsle --version
+
+          cp -f /tmp/cloudflared-mipsle "$GITHUB_WORKSPACE/overlay/trunk/user/cloudflared/cloudflared"
+          chmod 755 "$GITHUB_WORKSPACE/overlay/trunk/user/cloudflared/cloudflared"
+          ls -lh "$GITHUB_WORKSPACE/overlay/trunk/user/cloudflared/cloudflared"
+          echo "CF_TAG=${CF_TAG}" >> "$GITHUB_ENV"
+
+      - name: Clone mjl371/padavan-4.4, merge upstream fixes & apply customizations
+        run: |
+          set -euo pipefail
+          git clone https://github.com/mjl371/padavan-4.4.git "$BUILD_DIR"
+          "$GITHUB_WORKSPACE/scripts/apply-customizations.sh" "$BUILD_DIR" "$CF_TAG"
+          git -C "$BUILD_DIR" rev-parse --short=8 HEAD > "$BUILD_DIR/source-commit.txt"
+
+          echo "=== Running Padavan shellcheck suite (including cloudflared.sh & autostart.sh) ==="
+          (
+            cd "$BUILD_DIR"
+            sh ./trunk/tools/shellcheck.sh
+            shellcheck -W 0 -x -S warning -e SC2166,SC2164,SC2174,SC2039 ./trunk/user/cloudflared/cloudflared.sh
+          )
+
+      - name: Prepare mipsel-linux-uclibc toolchain
+        if: inputs.operation == 'build'
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/toolchain-mipsel"
+          sh dl_toolchain.sh
+          test -x toolchain-4.4.x/bin/mipsel-linux-uclibc-gcc
+
+      - name: Compile JCG-Q20 Padavan 4.4 firmware
+        if: inputs.operation == 'build'
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/trunk"
+          if ! fakeroot ./build_firmware_ci JCG-Q20; then
+            echo "::error::JCG-Q20 firmware build failed. Showing last 200 lines of build.log:"
+            tail -n 200 build.log || true
+            exit 1
+          fi
+
+      - name: Verify built rootfs, plugins, no-OC & pb-boot 24MB partition limit
+        if: inputs.operation == 'build'
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/trunk"
+
+          # 1. Verify CPU overclocking is NOT enabled in effective kernel .config
+          if grep -q '^CONFIG_MT7621_OC=y' linux-4.4.x/.config; then
+            echo "::error::CONFIG_MT7621_OC=y found in linux-4.4.x/.config!"
+            exit 1
+          fi
+
+          # 2. Verify all 4 requested plugins/features exist in romfs
+          for bin_path in \
+            romfs/bin/tc \
+            romfs/usr/lib/sqm/run.sh \
+            romfs/www/Advanced_SQM.asp \
+            romfs/usr/sbin/sshd \
+            romfs/usr/bin/ssh \
+            romfs/usr/libexec/sftp-server \
+            romfs/usr/sbin/wpa_supplicant \
+            romfs/usr/sbin/wpa_cli \
+            romfs/usr/sbin/wpa_passphrase \
+            romfs/usr/bin/cloudflared \
+            romfs/usr/bin/cloudflared.sh \
+            romfs/www/Advanced_cloudflared.asp; do
+            if [ ! -e "$bin_path" ]; then
+              echo "::error::Expected file missing from romfs: $bin_path"
+              exit 1
+            fi
+          done
+
+          # 3. Verify romfs/usr/bin/cloudflared was NOT corrupted by strip/sstrip
+          /tmp/qemu-mipsel-static romfs/usr/bin/cloudflared --version
+
+          # 4. Collect firmware & check size strictly < 24 MiB (pb-boot firmware partition)
+          mkdir -p "$GITHUB_WORKSPACE/firmware"
+          TRX_SRC=$(ls images/JCG-Q20*.trx | head -n 1)
+          TRX_SIZE=$(stat -c %s "$TRX_SRC")
+          echo "Generated TRX: $TRX_SRC (${TRX_SIZE} bytes / max ${MAX_TRX_BYTES} bytes)"
+          if [ "$TRX_SIZE" -ge "$MAX_TRX_BYTES" ]; then
+            echo "::error::TRX size ${TRX_SIZE} exceeds JCG Q20 pb-boot 24 MiB firmware partition (${MAX_TRX_BYTES})!"
+            exit 1
+          fi
+
+          DATE_STR=$(date +%Y%m%d)
+          OUT_TRX="$GITHUB_WORKSPACE/firmware/JCG-Q20_pb-boot_padavan-4.4_${DATE_STR}.trx"
+          cp -f "$TRX_SRC" "$OUT_TRX"
+          cp -f /tmp/cloudflared-mipsle "$GITHUB_WORKSPACE/firmware/cloudflared-linux-mipsle"
+          cp -f .config "$GITHUB_WORKSPACE/firmware/JCG-Q20.config.effective"
+          (
+            cd "$GITHUB_WORKSPACE/firmware"
+            sha256sum * > sha256sums.txt
+            md5sum *.trx > md5sums.txt
+          )
+          ls -lh "$GITHUB_WORKSPACE/firmware"
+
+      - name: Upload firmware artifact
+        if: success() && inputs.operation == 'build'
+        uses: actions/upload-artifact@v7
+        with:
+          name: jcg-q20-padavan-${{ github.run_number }}-${{ github.run_attempt }}
+          path: firmware/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release (keep latest only)
+        if: success() && inputs.operation == 'build' && inputs.publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="jcg-q20-$(date +%Y%m%d)-r${{ github.run_number }}"
+          SRC_SHA=$(cat "$BUILD_DIR/source-commit.txt" 2>/dev/null || echo "latest")
+          gh release create "$TAG" "$GITHUB_WORKSPACE"/firmware/* \
+            --title "JCG Q20 (pb-boot) Padavan 4.4 ${TAG}" \
+            --notes "### JCG Q20 (pb-boot) Padavan 4.4.198 定制固件
+
+          - **源码基线**：\`mjl371/padavan-4.4\` (\`${SRC_SHA}\`) + \`MeIsReallyBa/padavan-4.4\` 上游同步及 Ubuntu 24.04 / SQM 修复
+          - **引导兼容**：专为 **pb-boot（pdboot）** 分区布局适配（\`firmware\` 偏移 \`0x200000\`，容量上限 24 MiB，独立 \`CFG_Bdata\` 分区）
+          - **CPU 频率**：默认原厂 **880 MHz（未超频）**，低温长稳运行
+          - **内置组件**：
+            - **QoS 限速**：MT7621 硬件 QDMA QoS + SQM QoS（\`CAKE\` / \`fq_codel\` / \`tc\` / \`IFB\` / 内核调度模块）
+            - **SSH 服务**：完整版 \`OpenSSH\`（\`sshd\` / \`ssh\` / \`scp\` / \`ssh-keygen\`）+ \`sftp-server\`
+            - **完整版 \`wpa_supplicant\`**：含 \`wpa_supplicant\` / \`wpa_cli\` / \`wpa_passphrase\`，开启有线 \`wired\` + 无线 \`wext\` 驱动及全套 EAP（\`MD5\` / \`MSCHAPV2\` / \`TLS\` / \`PEAP\` / \`TTLS\` / \`FAST\` / \`GTC\` / \`PWD\` / \`LEAP\` / \`PKCS12\`）与 WPA/WPA2/PMF
+            - **Cloudflared (\`${CF_TAG}\`)**：官方源码交叉编译 \`mipsle\` 软浮点并内置于 \`/usr/bin/cloudflared\`，集成网页后台 **内网穿透 -> Cloudflared** 管理界面与内存日志守护（零闪存磨损）"
+
+          # Keep only the latest Release & Git Tag
+          for old_tag in $(gh release list --limit 100 --json tagName -q ".[] | select(.tagName != \"$TAG\") | .tagName"); do
+            gh release delete "$old_tag" --yes --cleanup-tag || true
+          done
