@@ -123,14 +123,6 @@ def_txt = defaults_c.read_text(encoding="utf-8", errors="surrogateescape")
 def_txt = def_txt.replace('{ "sqm_script", "simple" },', '{ "sqm_script", "simple.qos" },')
 defaults_c.write_text(def_txt, encoding="utf-8", errors="surrogateescape")
 
-patch_once(
-    "user/wpa_supplicant/Makefile",
-    "CONFIG_EAP_GTC=y",
-    "\techo CONFIG_EAP_MSCHAPV2=y >> $(SRC_NAME)/.config",
-    "\techo CONFIG_EAP_MSCHAPV2=y >> $(SRC_NAME)/.config\n"
-    "\techo CONFIG_EAP_GTC=y >> $(SRC_NAME)/.config",
-)
-
 # 4. Wire APP_CLOUDFLARED / CONFIG_FIRMWARE_INCLUDE_CLOUDFLARED across Padavan user/rc/httpd/www
 patch_once(
     "user/Makefile",
